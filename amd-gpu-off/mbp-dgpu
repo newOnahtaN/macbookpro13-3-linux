@@ -1,0 +1,51 @@
+#!/bin/sh
+# MacBookPro13,3: cut power to the idle AMD Radeon Pro 460 in Intel graphics mode
+# In Intel mode (gpu-power-prefs=Intel, amdgpu blacklisted) the Radeon sits in D0 at full idle
+# power with no driver (61 C at idle). The gmux can cut its rails: port 0x50 (DISCRETE_POWER),
+# 1 then 0 = off, 1 then 3 = on -- the same sequence apple-gmux's gmux_set_discrete_state() uses.
+# We go through apple-gmux's debugfs port interface so the driver's locking is respected.
+# Usage: mbp-dgpu off|on|status
+G=/sys/kernel/debug/apple_gmux
+ROOT=0000:00:01.0          # PEG0, the Radeon's root port (no hotplug, no AER)
+GPU=0000:01:00.0           # Radeon
+HDMI=0000:01:00.1          # Radeon HDMI audio (snd_hda_intel)
+log() { logger -t mbp-dgpu "$*"; echo "mbp-dgpu: $*"; }
+port_rd() { echo $(($1)) > $G/selected_port && od -An -tu1 -N1 $G/selected_port_data | tr -d ' '; }
+port_wr() { echo $(($1)) > $G/selected_port && printf "\\$(printf %03o $2)" > $G/selected_port_data; }
+[ -e $G/selected_port ] || { mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug; }
+[ -e $G/selected_port ] || { log "apple_gmux debugfs missing; doing nothing"; exit 0; }
+
+case "$1" in
+status)
+	echo "discrete power port 0x50 = $(port_rd 0x50) (3 = on, 0 = off); display switch 0x10 = $(port_rd 0x10) (2 = Intel)"
+	[ -e /sys/bus/pci/devices/$GPU ] && echo "$GPU present ($(cat /sys/bus/pci/devices/$GPU/power_state))" || echo "$GPU not present"
+	;;
+off)
+	# Safety: only when the panel is on Intel and nothing drives the Radeon.
+	if grep -qw amdgpu /proc/modules; then log "amdgpu is loaded; not cutting power"; exit 0; fi
+	if [ "$(port_rd 0x10)" != 2 ]; then log "gmux display is not on Intel; not cutting power"; exit 0; fi
+	edp=
+	for c in /sys/class/drm/card*-eDP-*; do
+		[ -e "$c/status" ] || continue
+		case "$(readlink -f "$c")" in */0000:00:02.0/drm/*) ;; *) continue ;; esac
+		[ "$(cat "$c/status")" = connected ] && edp=1
+	done
+	[ -n "$edp" ] || { log "no connected Intel eDP panel; not cutting power"; exit 0; }
+	[ "$(port_rd 0x50)" = 0 ] && { log "already off"; exit 0; }
+	# Take the Radeon's functions off the PCI bus first, so no driver touches a dead device.
+	for d in $HDMI $GPU; do
+		[ -e /sys/bus/pci/devices/$d/remove ] && echo 1 > /sys/bus/pci/devices/$d/remove
+	done
+	port_wr 0x50 1; port_wr 0x50 0
+	sleep 0.3
+	log "Radeon powered off (port 0x50 = $(port_rd 0x50))"
+	;;
+on)
+	[ "$(port_rd 0x50)" = 3 ] && { log "already on"; exit 0; }
+	port_wr 0x50 1; port_wr 0x50 3
+	sleep 1
+	[ "$2" = norescan ] || echo 1 > /sys/bus/pci/devices/$ROOT/rescan
+	log "Radeon powered on (port 0x50 = $(port_rd 0x50))"
+	;;
+*) echo "usage: $0 off|on|status" >&2; exit 2 ;;
+esac

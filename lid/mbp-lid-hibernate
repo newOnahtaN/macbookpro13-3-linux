@@ -1,0 +1,42 @@
+#!/bin/sh
+# MacBookPro13,3: hibernate once the lid has been closed for 5 minutes
+# logind can't delay a lid action, so logind still just locks on lid close (10-mac-lid.conf) and
+# this watcher hibernates if the lid stays shut. Real S3 sleep isn't used on the 13,3: 5 GHz Wi-Fi
+# fails after S3 until a cold boot, and Thunderbolt needs acpi_call workarounds.
+# Usage: mbp-lid-hibernate [--state-file F] [--delay SECONDS] [--poll SECONDS] [--dry-run]
+STATE=/proc/acpi/button/lid/LID0/state
+DELAY=300
+POLL=10
+DRY=
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--state-file) STATE=$2; shift ;;
+	--delay) DELAY=$2; shift ;;
+	--poll) POLL=$2; shift ;;
+	--dry-run) DRY=1 ;;
+	esac
+	shift
+done
+log() { logger -t mbp-lid "$*"; [ -n "$DRY" ] && echo "mbp-lid: $*"; return 0; }
+closed_for=0
+log "watching $STATE (hibernate after ${DELAY}s closed)"
+while :; do
+	sleep "$POLL"
+	if grep -q closed "$STATE" 2>/dev/null; then
+		[ $closed_for -eq 0 ] && log "lid closed; hibernating in ${DELAY}s unless it is opened"
+		closed_for=$((closed_for + POLL))
+		if [ $closed_for -ge "$DELAY" ]; then
+			log "lid closed for ${closed_for}s: hibernating"
+			# reset first so a failed or refused hibernate waits a full delay before retrying
+			closed_for=0
+			if [ -n "$DRY" ]; then
+				log "(dry run) would run: systemctl hibernate"
+			elif ! systemctl hibernate; then
+				log "systemctl hibernate failed"
+			fi
+		fi
+	else
+		[ $closed_for -gt 0 ] && log "lid opened after ${closed_for}s; not hibernating"
+		closed_for=0
+	fi
+done

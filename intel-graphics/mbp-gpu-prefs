@@ -1,0 +1,26 @@
+#!/bin/bash
+# MacBookPro13,3: choose which GPU the Mac firmware drives the panel with at power-on.
+# Writes Apple's gpu-power-prefs NVRAM variable (same one macOS's
+# "automatic graphics switching" uses). Takes effect only after a full power-off + power-on.
+#   mbp-gpu-prefs            show current value
+#   mbp-gpu-prefs intel      integrated (Intel) GPU only   -> data 01 00 00 00
+#   mbp-gpu-prefs default    restore the original value    -> data 00 00 00 00
+# Hardware escape hatch if ever needed: hold Option+Cmd+P+R at power-on (NVRAM reset).
+set -e
+V=/sys/firmware/efi/efivars/gpu-power-prefs-fa4ce28d-b62f-4c99-9cc3-6815686e30f9
+LOG=/var/log/mbp-gpu-prefs.log
+show() { if [ -e "$V" ]; then od -A n -t x1 "$V"; else echo "(not set)"; fi; }
+case "${1:-show}" in
+show) show; exit 0 ;;
+intel)   data='\x01\x00\x00\x00' ;;
+default) data='\x00\x00\x00\x00' ;;
+*) echo "usage: $0 [show|intel|default]" >&2; exit 2 ;;
+esac
+[ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
+before=$(show)
+[ -e "$V" ] && chattr -i "$V"
+[ -e "$V" ] && rm -f "$V"
+printf "\x07\x00\x00\x00$data" > "$V"
+after=$(show)
+echo "$(date -Is) $1: before [$before] after [$after]" >> "$LOG"
+echo "gpu-power-prefs now: $after  (power off fully, then power on, for it to take effect)"

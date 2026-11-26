@@ -1,0 +1,12 @@
+# MacBookPro13,3: power the AMD Radeon off again after hibernate
+# Hibernate is a real power-off, and the firmware powers the Radeon back on at the next boot.
+[Unit]
+Description=MacBookPro13,3: power off the idle AMD GPU after wake
+After=hibernate.target suspend.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/mbp-dgpu off
+
+[Install]
+WantedBy=hibernate.target suspend.target hybrid-sleep.target suspend-then-hibernate.target

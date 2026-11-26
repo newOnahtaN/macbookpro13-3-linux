@@ -1,0 +1,32 @@
+#!/bin/bash
+# MacBookPro13,3 Intel-graphics boot check
+# In Intel mode the AMD driver is blacklisted, so if the firmware ever powers on with the
+# panel switched to the AMD GPU (e.g. after an NVRAM reset, or macOS rewriting
+# gpu-power-prefs), i915 finds no panel and the screen would stay black. This waits for
+# i915's eDP connector; if it never appears it re-asserts the Intel preference and reboots
+# once into the SAFE entry (nomodeset, firmware framebuffer - always shows a picture).
+# Runs only when the AMD driver is blacklisted and nomodeset is absent, so it cannot loop.
+LOG=/var/log/mbp-display-check.log
+grep -qw nomodeset /proc/cmdline && exit 0
+grep -q 'modprobe.blacklist=[^ ]*amdgpu' /proc/cmdline || exit 0
+for i in $(seq 1 60); do
+	for c in /sys/class/drm/card*-eDP-*; do
+		[ -e "$c/status" ] || continue
+		drv=$(basename "$(readlink -f "$c/device/device/driver" 2>/dev/null)")
+		if [ "$drv" = i915 ] && [ "$(cat "$c/status")" = connected ]; then
+			echo "$(date -Is) OK: $(basename "$c") connected on i915 after ${i}x0.5s" >> "$LOG"
+			exit 0
+		fi
+	done
+	sleep 0.5
+done
+{
+	echo "$(date -Is) FAILED: no i915 eDP panel after 30 s"
+	echo "  connectors: $(for c in /sys/class/drm/card*-*; do printf '%s=%s ' "$(basename $c)" "$(cat $c/status)"; done)"
+	echo "  gpu-power-prefs: $(od -A n -t x1 /sys/firmware/efi/efivars/gpu-power-prefs-fa4ce28d-b62f-4c99-9cc3-6815686e30f9 2>/dev/null)"
+	echo "  re-asserting Intel preference, rebooting into mbp-safe"
+} >> "$LOG"
+/usr/local/sbin/mbp-gpu-prefs intel >> "$LOG" 2>&1 || true
+grub-reboot mbp-safe
+sync
+systemctl reboot

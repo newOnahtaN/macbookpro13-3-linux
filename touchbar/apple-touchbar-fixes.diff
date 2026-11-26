@@ -1,0 +1,111 @@
+--- a/apple-touchbar.c
++++ b/apple-touchbar.c
+@@ -150,6 +150,7 @@
+ 	}			mode_iface, disp_iface;
+ 
+ 	struct input_handler	inp_handler;
++	bool			inp_handler_registered;
+ 	struct input_handle	kbd_handle;
+ 	struct input_handle	tpd_handle;
+ 
+@@ -278,7 +279,8 @@
+ 
+ 	kfree(buf);
+ 
+-	return rc;
++	/* usb_control_msg() returns the byte count on success; callers expect 0 */
++	return rc < 0 ? rc : 0;
+ }
+ 
+ static int appletb_set_tb_disp(struct appletb_device *tb_dev,
+@@ -374,7 +376,7 @@
+ 	if (pending_disp != APPLETB_CMD_DISP_NONE)
+ 		rc2 = appletb_set_tb_disp(tb_dev, pending_disp);
+ 
+-	if (restore_autopm && tb_dev->tb_autopm_off)
++	if (restore_autopm && tb_dev->tb_autopm_off && tb_dev->disp_field)
+ 		appletb_disable_autopm(tb_dev->disp_field->report->device);
+ 
+ 	spin_lock_irqsave(&tb_dev->tb_lock, flags);
+@@ -1255,6 +1257,7 @@
+ 				rc);
+ 			goto mark_inactive;
+ 		}
++		tb_dev->inp_handler_registered = true;
+ 
+ 		/* initialize sysfs attributes */
+ 		rc = sysfs_create_group(&tb_dev->mode_iface.hdev->dev.kobj,
+@@ -1272,6 +1275,7 @@
+ 
+ unreg_handler:
+ 	input_unregister_handler(&tb_dev->inp_handler);
++	tb_dev->inp_handler_registered = false;
+ mark_inactive:
+ 	appletb_test_and_mark_inactive(tb_dev, hdev);
+ 	cancel_delayed_work_sync(&tb_dev->tb_work);
+@@ -1294,6 +1298,7 @@
+ 				   &appletb_attr_group);
+ 
+ 		input_unregister_handler(&tb_dev->inp_handler);
++		tb_dev->inp_handler_registered = false;
+ 
+ 		cancel_delayed_work_sync(&tb_dev->tb_work);
+ 		appletb_set_tb_mode(tb_dev, APPLETB_CMD_MODE_OFF);
+@@ -1303,6 +1308,22 @@
+ 			hid_hw_power(tb_dev->disp_iface.hdev, PM_HINT_NORMAL);
+ 
+ 		dev_info(tb_dev->log_dev, "Touchbar deactivated\n");
++	} else if (tb_dev->inp_handler_registered &&
++		   (hdev == tb_dev->mode_iface.hdev ||
++		    hdev == tb_dev->disp_iface.hdev)) {
++		/*
++		 * Removed while inactive (e.g. after a resume that never
++		 * re-activated the bar): still tear down what probe set up,
++		 * or the input core keeps a handler pointing into freed
++		 * module memory.
++		 */
++		if (tb_dev->mode_iface.hdev)
++			sysfs_remove_group(&tb_dev->mode_iface.hdev->dev.kobj,
++					   &appletb_attr_group);
++		input_unregister_handler(&tb_dev->inp_handler);
++		tb_dev->inp_handler_registered = false;
++		cancel_delayed_work_sync(&tb_dev->tb_work);
++		dev_info(tb_dev->log_dev, "Touchbar torn down while inactive\n");
+ 	}
+ 
+ 	hid_hw_close(hdev);
+@@ -1405,8 +1426,14 @@
+ 	if (iface_info)
+ 		iface_info->suspended = false;
+ 
++	/*
++	 * T1 has no display interface (disp_iface.hdev stays NULL), so requiring
++	 * it here meant a T1 bar was never restored after resume. Match the
++	 * activation rule in appletb_test_and_mark_active().
++	 */
+ 	if ((tb_dev->mode_iface.hdev && !tb_dev->mode_iface.suspended) &&
+-	    (tb_dev->disp_iface.hdev && !tb_dev->disp_iface.suspended)) {
++	    (tb_dev->is_t1 ||
++	     (tb_dev->disp_iface.hdev && !tb_dev->disp_iface.suspended))) {
+ 		/*
+ 		 * Restore touch bar state. Note that autopm state is not
+ 		 * preserved, so need explicitly restore that here.
+@@ -1471,6 +1498,7 @@
+ 	.input_configured = appletb_input_configured,
+ #ifdef CONFIG_PM
+ 	.suspend = appletb_suspend,
++	.resume = appletb_reset_resume,
+ 	.reset_resume = appletb_reset_resume,
+ #endif
+ };
+@@ -1500,6 +1528,10 @@
+ static void __exit appletb_exit(void)
+ {
+ 	hid_unregister_driver(&appletb_hid_driver);
++	if (appletb_dev->inp_handler_registered) {
++		input_unregister_handler(&appletb_dev->inp_handler);
++		appletb_dev->inp_handler_registered = false;
++	}
+ 	appletb_free_device(appletb_dev);
+ }
+ 

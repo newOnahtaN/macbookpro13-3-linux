@@ -1,0 +1,21 @@
+#!/bin/sh
+# MacBookPro13,3: make hibernation images durable
+#
+# The kernel writes the hibernation image with plain REQ_SYNC writes and never flushes the
+# drive's cache, and this Apple SSD (Samsung SM961, volatile write cache) loses the image at
+# power-off -- twice tested, the next boot found nothing. With the cache off for the duration,
+# every write is on flash before it completes. The feature is changeable but not saveable, so
+# any power cycle restores the normal fast setting even if the "post" step never runs.
+NVME=/usr/sbin/nvme
+case "$1/$2" in
+pre/hibernate|pre/hybrid-sleep|pre/suspend-then-hibernate)
+	sync
+	"$NVME" set-feature /dev/nvme0 -f 0x06 -V 0 >/dev/null 2>&1 &&
+		logger -t mbp-nvme-cache "SSD write cache OFF before $2"
+	;;
+post/hibernate|post/hybrid-sleep|post/suspend-then-hibernate)
+	"$NVME" set-feature /dev/nvme0 -f 0x06 -V 1 >/dev/null 2>&1 &&
+		logger -t mbp-nvme-cache "SSD write cache ON after $2"
+	;;
+esac
+exit 0

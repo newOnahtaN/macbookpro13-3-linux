@@ -1,0 +1,14 @@
+# Set the Wi-Fi regulatory domain at boot. Without it the world domain (00) makes every 5 GHz
+# channel passive-scan only, and no 5 GHz network ever appears. install.sh fills in @CC@.
+[Unit]
+Description=Set wireless regulatory domain
+After=network-pre.target
+Before=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/iw reg set @CC@
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,22 @@
+#!/bin/sh
+# MacBookPro13,3: take the BCM43602 Wi-Fi off its driver across every sleep
+# Per a MacBookPro13,2 owner who got hibernate working (github.com/xeeban/macbook-t1-linux,
+# sleep-resume/60-brcmfmac-wifi.sh): brcmfmac's message ring wedges across sleep, after which the
+# device fails its suspend callback (-5) and blocks later sleeps; modprobe -r fails because
+# NetworkManager holds the module, so unbind/bind the PCI device instead. After hibernation the chip
+# has genuinely lost power, which the driver's restore path does not handle.
+DEV=0000:03:00.0
+DRV=/sys/bus/pci/drivers/brcmfmac
+case "$1" in
+pre)
+	if [ -e "$DRV/$DEV" ]; then
+		echo "$DEV" > "$DRV/unbind" && logger -t mbp-brcmfmac "Wi-Fi unbound before $2"
+	fi
+	;;
+post)
+	if [ ! -e "$DRV/$DEV" ] && [ -e "/sys/bus/pci/devices/$DEV" ]; then
+		echo "$DEV" > "$DRV/bind" && logger -t mbp-brcmfmac "Wi-Fi bound after $2"
+	fi
+	;;
+esac
+exit 0

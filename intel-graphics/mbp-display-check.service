@@ -1,0 +1,12 @@
+[Unit]
+Description=MacBook: fall back to safe graphics if Intel graphics finds no panel
+After=systemd-udev-settle.service systemd-modules-load.service
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/mbp-display-check
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

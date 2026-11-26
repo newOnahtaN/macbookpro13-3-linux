@@ -1,0 +1,17 @@
+# MacBookPro13,3: power the idle AMD Radeon off in Intel graphics mode
+# Measured on battery: 26.8 W -> 16.7 W, Radeon die 58 C -> 35 C. ExecStop powers it back on
+# before shutdown/reboot so the firmware always finds the card in its normal state.
+# /usr/local/sbin/mbp-dgpu refuses to act unless amdgpu is unloaded, the gmux display is on
+# Intel and an Intel eDP panel is connected.
+[Unit]
+Description=MacBookPro13,3: power off the idle AMD GPU (Intel graphics mode)
+After=mbp-display-check.service systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/mbp-dgpu off
+ExecStop=/usr/local/sbin/mbp-dgpu on norescan
+
+[Install]
+WantedBy=multi-user.target

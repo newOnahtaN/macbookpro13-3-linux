@@ -1,0 +1,10 @@
+# Added, for the MacBookPro13,3.
+# libinput's shipped "[Apple Internal Keyboard (SPI)]" entry requires MatchVendor=0x05AC,
+# but the applespi keyboard reports vendor 0x0000, so it never matched. Without the
+# "internal" tag, disable-while-typing never pairs the touchpad with this keyboard,
+# which is why palms on the trackpad registered while typing.
+[Apple SPI Keyboard (applespi, vendor 0)]
+MatchUdevType=keyboard
+MatchBus=spi
+MatchName=Apple SPI Keyboard
+AttrKeyboardIntegration=internal

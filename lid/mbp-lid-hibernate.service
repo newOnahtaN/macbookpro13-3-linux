@@ -1,0 +1,11 @@
+# MacBookPro13,3: hibernate after the lid has been closed for 5 minutes
+[Unit]
+Description=MacBookPro13,3: hibernate after 5 minutes with the lid closed
+
+[Service]
+ExecStart=/usr/local/sbin/mbp-lid-hibernate
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

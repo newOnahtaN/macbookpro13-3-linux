@@ -1,0 +1,29 @@
+#!/bin/sh
+# MacBookPro13,3: a hidden "SAFE graphics" GRUB entry (id mbp-safe) for the newest kernel.
+# nomodeset = no GPU driver at all; the firmware framebuffer always shows a picture.
+# mbp-display-check.service boots into it once (grub-reboot) if Intel graphics finds no panel.
+# It is never the default. Remove this file and run update-grub to undo.
+set -e
+k=$(ls /boot/vmlinuz-*-generic 2>/dev/null | sort -V | tail -1)
+[ -n "$k" ] || exit 0
+ver=${k#/boot/vmlinuz-}
+initrd=/boot/initrd.img-$ver
+[ -f "$initrd" ] || exit 0
+uuid=$GRUB_DEVICE_UUID
+[ -n "$uuid" ] || exit 0
+base="$GRUB_CMDLINE_LINUX $GRUB_CMDLINE_LINUX_DEFAULT"
+safe="$(echo "$base" | sed 's/\bnomodeset\b//g; s/modprobe\.blacklist=amdgpu//g; s/  */ /g; s/^ //; s/ $//') nomodeset"
+echo "Adding MacBook SAFE graphics entry for $ver" >&2
+cat <<EOT
+menuentry 'Ubuntu $ver - SAFE graphics (nomodeset)' --class ubuntu --class gnu-linux --class os --id 'mbp-safe' {
+	load_video
+	set gfxpayload=\$linux_gfx_mode
+	insmod gzio
+	insmod part_gpt
+	insmod ext2
+	search --no-floppy --fs-uuid --set=root $uuid
+	echo 'Loading Linux $ver (SAFE graphics) ...'
+	linux /boot/vmlinuz-$ver root=UUID=$uuid ro $safe
+	initrd $initrd
+}
+EOT
