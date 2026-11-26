@@ -9,7 +9,7 @@
 #   --reinstall                       redo parts that already look installed (default: skip them)
 #
 # Parts, in the recommended order:
-#   wifi boot intel-graphics amd-gpu-off hibernate lid touchbar speakers input
+#   wifi boot intel-graphics amd-gpu-off hibernate lid touchbar speakers input kernel-updates
 #
 # Every file it replaces is backed up next to the original as <name>.bak-mbp-<date>.
 # Read each part's README before running it. Nothing here touches the EFI partition.
@@ -18,7 +18,7 @@ cd "$(dirname "$(readlink -f "$0")")" || exit 1
 HERE=$PWD
 STAMP=$(date +%Y%m%d-%H%M%S)
 DRY= YES= STATUS= REINSTALL= NEED_GRUB= NEED_INITRAMFS= NOTES=()
-PARTS_ALL=(wifi boot intel-graphics amd-gpu-off hibernate lid touchbar speakers input)
+PARTS_ALL=(wifi boot intel-graphics amd-gpu-off hibernate lid touchbar speakers input kernel-updates)
 PARTS=()
 for a in "$@"; do
 	case "$a" in
@@ -68,6 +68,7 @@ st_touchbar()       { grep -qs inp_handler_registered /usr/src/apple-ib-drv-*/ap
 st_speakers()       { [ -n "$(find /lib/modules/"$(uname -r)"/updates -name 'snd-hda-codec-cs8409.ko*' 2>/dev/null)" ] &&
                       systemctl is-enabled -q mbp-audio-resume.service 2>/dev/null; }
 st_input()          { grep -qs 'Apple SPI Keyboard' /etc/libinput/local-overrides.quirks; }
+st_kernel-updates() { systemctl is-enabled -q mbp-kernel-check.service 2>/dev/null; }
 
 if [ -n "$STATUS" ]; then
 	echo "Model: $(cat /sys/class/dmi/id/product_name 2>/dev/null)   kernel: $(uname -r)"
@@ -255,13 +256,43 @@ part_speakers() {
 	put speakers/mbp-audio-reinit /usr/local/sbin/mbp-audio-reinit 755
 	put speakers/mbp-audio-resume.service /etc/systemd/system/mbp-audio-resume.service
 	run systemctl daemon-reload; run systemctl enable mbp-audio-resume.service
-	note "Speakers: after every kernel update, run: sudo $HERE/speakers/build-speaker-driver.sh"
+	st_kernel-updates || note "Speakers: after every kernel update, run: sudo $HERE/speakers/build-speaker-driver.sh (or install kernel-updates, which does it for you)"
 }
 
 part_input() {
 	info "Palm rejection: tags the SPI keyboard as internal so disable-while-typing works."
 	put input/local-overrides.quirks /etc/libinput/local-overrides.quirks
 	note "Palm rejection: takes effect at the next login."
+}
+
+part_kernel-updates() {
+	info "New kernels get one trial boot and a check (Wi-Fi, screen, Touch Bar, speakers, kernel log)."
+	info "Pass: it becomes the default. Fail or hang: you're back on the old kernel. You get a notification."
+	local f
+	for f in /etc/default/grub.d/*.cfg; do
+		[ "$f" = /etc/default/grub.d/93-mbp-kernel.cfg ] && continue
+		grep -qs '^GRUB_DEFAULT=' "$f" && ! grep -qs '^GRUB_DEFAULT=saved' "$f" &&
+			warn "$f also sets GRUB_DEFAULT (a kernel pin?). Remove that line, or new kernels can't become the default."
+	done
+	if systemctl is-enabled -q mbp-audio-resume.service 2>/dev/null; then
+		put speakers/build-speaker-driver.sh /usr/local/sbin/mbp-speaker-build 755
+		[ -f /usr/local/share/mbp-speakers/snd_hda_macbookpro.tar.gz ] ||
+			run bash speakers/build-speaker-driver.sh --fetch-only /usr/local/share/mbp-speakers/snd_hda_macbookpro.tar.gz
+	fi
+	put kernel-updates/mbp-kernel /usr/local/sbin/mbp-kernel 755
+	put kernel-updates/mbp-kernel.sleep /usr/lib/systemd/system-sleep/mbp-kernel 755
+	put kernel-updates/mbp-kernel-check.service /etc/systemd/system/mbp-kernel-check.service
+	put kernel-updates/99mbp-kernel /etc/apt/apt.conf.d/99mbp-kernel
+	put kernel-updates/93-mbp-kernel.cfg /etc/default/grub.d/93-mbp-kernel.cfg
+	run systemctl daemon-reload; run systemctl enable mbp-kernel-check.service
+	run update-grub
+	run /usr/local/sbin/mbp-kernel init
+	local hwe; hwe=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'linux-*generic-hwe-*' 2>/dev/null | awk '/^ii/ {print $2}' | tr '\n' ' ')
+	if [ -n "$hwe" ]; then
+		info "Ubuntu's HWE kernels move to newer series over time (a 7.3 kernel broke Wi-Fi on this card)."
+		ask "Stay on the 7.0 series by removing $hwe(linux-generic stays)?" && run apt-get remove -y $hwe
+	fi
+	note "Kernel updates: check any time with 'sudo mbp-kernel status'."
 }
 
 # ---------------------------------------------------------------- main

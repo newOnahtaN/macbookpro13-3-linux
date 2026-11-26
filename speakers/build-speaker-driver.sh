@@ -4,6 +4,8 @@
 #   sudo ./build-speaker-driver.sh [--build-only] [kernel-version]   (default: the running kernel)
 # --build-only builds and checks the module without installing it (no root needed).
 # MBP_SRC_TARBALL=/path/to/the/pinned.tar.gz uses a local copy instead of downloading (still checksummed).
+#   sudo ./build-speaker-driver.sh --fetch-only FILE   download and verify the pinned tarball to FILE, then stop
+#   (kernel-updates/ keeps one so new kernels can be built without a network).
 # Needs: the kernel headers, and Ubuntu's own kernel source for that version
 #   sudo apt install linux-headers-<kver> linux-source-<X.Y.Z>
 # Building against Ubuntu's source (not mainline) matters: Ubuntu's struct hda_multi_out differs,
@@ -14,12 +16,24 @@ COMMIT=1931615d723899f64b352e9e7ed2368c21c49728
 SHA256=03126ea898cb422fc39af1fc96412121ce4bc884b9902fd24d57af3c588d4214
 URL=https://codeload.github.com/davidjo/snd_hda_macbookpro/tar.gz/$COMMIT
 BUILD_ONLY=
+if [ "${1:-}" = --fetch-only ]; then
+	[ -n "${2:-}" ] || { echo "usage: $0 --fetch-only FILE" >&2; exit 1; }
+	T=$(mktemp); trap 'rm -f "$T"' EXIT
+	curl -fsSL -o "$T" "$URL"
+	echo "$SHA256  $T" | sha256sum -c --quiet || { echo "checksum mismatch, aborting" >&2; exit 1; }
+	install -D -m 644 "$T" "$2"; echo "saved $2"; exit 0
+fi
 [ "${1:-}" = --build-only ] && { BUILD_ONLY=1; shift; }
 KVER=${1:-$(uname -r)}
 SRCVER=$(echo "$KVER" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')
 TAR=/usr/src/linux-source-$SRCVER.tar.bz2
 [ -n "$BUILD_ONLY" ] || [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
 [ -f "$TAR" ] || { echo "missing $TAR -- sudo apt install linux-source-$SRCVER" >&2; exit 1; }
+# The source must be the same Ubuntu build as the kernel (e.g. 7.0.0-45.45 for 7.0.0-45-generic).
+ABI=$(echo "$KVER" | sed -E 's/^[0-9.]+-([0-9]+)-.*/\1/')
+SRCPKG=$(dpkg-query -W -f='${Version}' "linux-source-$SRCVER" 2>/dev/null || true)
+[ "${SRCPKG#"$SRCVER"-}" != "$SRCPKG" ] && [ "$(echo "${SRCPKG#"$SRCVER"-}" | cut -d. -f1)" = "$ABI" ] ||
+	{ echo "linux-source-$SRCVER is ${SRCPKG:-not installed}, not the -$ABI build -- sudo apt install linux-source-$SRCVER" >&2; exit 1; }
 [ -d "/lib/modules/$KVER/build" ] || { echo "missing headers -- sudo apt install linux-headers-$KVER" >&2; exit 1; }
 W=$(mktemp -d /tmp/mbp-speaker-build.XXXXXX); trap 'rm -rf "$W"' EXIT
 if [ -n "${MBP_SRC_TARBALL:-}" ]; then cp "$MBP_SRC_TARBALL" "$W/src.tar.gz"

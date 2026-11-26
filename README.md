@@ -18,6 +18,7 @@ readable file, and the installer asks before every step.
 | Microphone | ✅ | Works with the speaker driver; nothing extra needed |
 | Wi-Fi 5 GHz | ✅ ~500 Mbit/s | Apple calibration file + a regulatory domain |
 | Restart | ✅ | `reboot=pci` |
+| Kernel updates | ✅ hands-off | Each new kernel gets one trial boot and a check, then becomes the default or is dropped |
 | Palm rejection | ✅ | libinput quirk for the SPI keyboard |
 | Real sleep (S3) | ❌ not used | Breaks 5 GHz Wi-Fi until a reboot; see [docs/DEAD-ENDS.md](docs/DEAD-ENDS.md) |
 | External displays | ❓ untested | Probably wired to the AMD GPU, which this setup turns off |
@@ -53,21 +54,23 @@ Or install single parts: `sudo ./install.sh wifi hibernate`. The parts, in order
 7. [**touchbar**](touchbar/README.md): 4 fixes for [t1-touchbar](https://github.com/AJ-dev-i60/t1-touchbar), which you install first
 8. [**speakers**](speakers/README.md): build [davidjo/snd_hda_macbookpro](https://github.com/davidjo/snd_hda_macbookpro) properly for Ubuntu; reload after wake
 9. [**input**](input/README.md): palm rejection while typing
+10. [**kernel-updates**](kernel-updates/README.md): trial-boot new kernels, check them, keep or drop them automatically; rebuilds the speaker driver
 
 Every file it replaces is backed up as `<file>.bak-mbp-<date>`. After installing, do a **full
 shut-down and power-on**: the Intel graphics switch only takes effect at a cold start.
 
 ## Things to know
 
-- **Kernel updates:** the Touch Bar driver rebuilds itself (DKMS). The speaker driver doesn't:
-  after a kernel update, run `sudo ./speakers/build-speaker-driver.sh`, or the speakers go silent
-  until you do. The `linux-source` package for the new kernel must be installed.
+- **Kernel updates:** with [kernel-updates](kernel-updates/README.md) installed there's nothing to
+  do: each new kernel is tried once, checked, and kept or dropped, and you get a notification.
+  Without it, run `sudo ./speakers/build-speaker-driver.sh` after every kernel update (the Touch
+  Bar driver is DKMS and rebuilds itself), or the speakers go silent.
 - **Kernel 7.3 OEM broke Wi-Fi** on this card (scan failures, never associates). 7.0 works.
 - **If the screen ever stays black at boot** (for example after an NVRAM reset), wait about a
   minute. `mbp-display-check` restarts once into safe graphics by itself.
 - **Undo the Intel graphics switch:** `sudo mbp-gpu-prefs default`, or hold Option+Cmd+P+R at power-on.
 - **Logs:** `journalctl -t mbp-dgpu -t mbp-audio -t mbp-lid -t mbp-brcmfmac -t mbp-nvme-cache`,
-  and `/var/log/mbp-display-check.log`.
+  `/var/log/mbp-display-check.log` and `/var/log/mbp-kernel.log`.
 - **Don't** reload the speaker driver from a `/usr/lib/systemd/system-sleep/` hook. It deadlocks
   the resume; see [docs/DEAD-ENDS.md](docs/DEAD-ENDS.md).
 

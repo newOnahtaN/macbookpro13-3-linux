@@ -1,10 +1,14 @@
 #!/bin/sh
-# MacBookPro13,3: a hidden "SAFE graphics" GRUB entry (id mbp-safe) for the newest kernel.
+# MacBookPro13,3: a hidden "SAFE graphics" GRUB entry (id mbp-safe) for the known-good kernel
+# (kernel-updates/ records it), or else the newest kernel.
 # nomodeset = no GPU driver at all; the firmware framebuffer always shows a picture.
 # mbp-display-check.service boots into it once (grub-reboot) if Intel graphics finds no panel.
 # It is never the default. Remove this file and run update-grub to undo.
 set -e
-k=$(ls /boot/vmlinuz-*-generic 2>/dev/null | sort -V | tail -1)
+k=
+kg=$(cat /var/lib/mbp-kernel/known-good 2>/dev/null || true)
+[ -n "$kg" ] && [ -f "/boot/vmlinuz-$kg" ] && k=/boot/vmlinuz-$kg
+[ -n "$k" ] || k=$(ls /boot/vmlinuz-*-generic 2>/dev/null | sort -V | tail -1)
 [ -n "$k" ] || exit 0
 ver=${k#/boot/vmlinuz-}
 initrd=/boot/initrd.img-$ver

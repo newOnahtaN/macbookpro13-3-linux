@@ -1,0 +1,11 @@
+[Unit]
+Description=Test a newly installed kernel on its trial boot (MacBookPro13,3)
+After=local-fs.target NetworkManager.service
+RequiresMountsFor=/boot /var
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/mbp-kernel boot
+
+[Install]
+WantedBy=multi-user.target

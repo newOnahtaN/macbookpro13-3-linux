@@ -1,0 +1,241 @@
+#!/bin/bash
+# mbp-kernel: take Ubuntu kernel updates safely on the MacBookPro13,3.
+#
+# GRUB boots the "known-good" kernel (GRUB_DEFAULT=saved). When a newer kernel is installed:
+#   1. prepare (apt hook): build the speaker driver for it (the Touch Bar driver is DKMS) and
+#      arm a ONE-SHOT trial boot of it (grub-reboot). A trial that hangs or panics falls back to
+#      the known-good kernel on the next power-on by itself.
+#   2. check (every boot): on the trial boot, test Wi-Fi, the screen, the Touch Bar, the speakers
+#      and the kernel log. Pass: the new kernel becomes the default. Fail: the old one stays the
+#      default and a notification says so. Either way the user is told.
+#   3. The sleep hook makes a hibernated session always wake in the kernel that hibernated it.
+#
+#   sudo mbp-kernel status          what's installed, known-good, armed, failed
+#   sudo mbp-kernel retry <kver>    forget a failure and try that kernel again at the next restart
+#   sudo mbp-kernel check --dry-run run the checks on the running kernel, change nothing
+#   sudo mbp-kernel init            make the running kernel the known-good default (first install)
+set -uo pipefail
+S=/var/lib/mbp-kernel
+LOG=/var/log/mbp-kernel.log
+SPK=/usr/local/sbin/mbp-speaker-build
+SPK_TAR=/usr/local/share/mbp-speakers/snd_hda_macbookpro.tar.gz # pinned, sha256-checked by $SPK
+mkdir -p "$S"
+log() { echo "$(date -Is) $*" >> "$LOG"; }
+say() { echo "$*"; log "$*"; }
+
+# ---------- GRUB helpers ----------
+submenu() { grep -oE "gnulinux-advanced-[0-9a-f-]+" /boot/grub/grub.cfg | head -1; }
+grub_id() { local s; s=$(submenu); echo "$s>gnulinux-$1-advanced-${s#gnulinux-advanced-}"; }
+in_grub() { local s; s=$(submenu); grep -q "'gnulinux-$1-advanced-${s#gnulinux-advanced-}'" /boot/grub/grub.cfg; }
+next_entry() { grub-editenv /boot/grub/grubenv list | sed -n 's/^next_entry=//p'; }
+
+# ---------- state ----------
+kernels() { ls /boot/vmlinuz-*-generic 2>/dev/null | sed 's#/boot/vmlinuz-##' | sort -V; }
+newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$1" ]; }
+known_good() {
+	[ -s $S/known-good ] || uname -r > $S/known-good
+	cat $S/known-good
+}
+is_failed() { grep -qs "^$1 " $S/failed; }
+trial() { cat $S/trial 2>/dev/null; }
+
+# ---------- notifications to the logged-in desktop user ----------
+notify() { # urgency title body ; waits up to 20 min for a graphical login
+	local urg=$1 title=$2 body=$3 i s u uid
+	for i in $(seq 120); do
+		for s in $(loginctl list-sessions --no-legend | awk '{print $1}'); do
+			[ "$(loginctl show-session "$s" -p Active --value)" = yes ] || continue
+			case "$(loginctl show-session "$s" -p Type --value)" in wayland|x11) ;; *) continue ;; esac
+			u=$(loginctl show-session "$s" -p Name --value); uid=$(id -u "$u")
+			runuser -u "$u" -- env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus \
+				notify-send -u "$urg" -a "Kernel updates" -i system-software-update "$title" "$body" \
+				&& { log "notified $u: $title"; return 0; }
+		done
+		sleep 10
+	done
+	log "could not notify (no graphical session): $title"
+}
+
+# ---------- readiness of a kernel: drivers built ----------
+has_spk() { [ -x "$SPK" ] && systemctl is-enabled -q mbp-audio-resume.service 2>/dev/null; }
+has_tb() { [ -n "$(dkms status apple-ib-drv 2>/dev/null)" ]; }
+spk_ok() { ! has_spk || [ -f /lib/modules/$1/updates/codecs/cirrus/snd-hda-codec-cs8409.ko ]; }
+tb_ok() { ! has_tb || ls /lib/modules/$1/updates/dkms/apple-touchbar.ko* >/dev/null 2>&1; }
+ready() {
+	local k=$1 stamp=$S/built-attempt-$1
+	if ! { tb_ok "$k" && spk_ok "$k"; } && ! [ -n "$(find "$stamp" -mmin -360 2>/dev/null)" ]; then
+		touch "$stamp" # at most one build attempt per kernel every 6 h
+		tb_ok "$k" || { log "$k: building Touch Bar driver (dkms)"; dkms autoinstall -k "$k" >> "$LOG" 2>&1; }
+		spk_ok "$k" || { log "$k: building speaker driver"; { [ -f "$SPK_TAR" ] && export MBP_SRC_TARBALL=$SPK_TAR; "$SPK" "$k"; } >> "$LOG" 2>&1; }
+	fi
+	tb_ok "$k" && spk_ok "$k" && in_grub "$k"
+}
+
+# ---------- arm the newest candidate as a one-shot trial ----------
+arm() {
+	local kg c k id
+	kg=$(known_good); c=
+	for k in $(kernels); do newer "$k" "$kg" && ! is_failed "$k" && c=$k; done
+	if [ -z "$c" ]; then
+		[ -n "$(trial)" ] && [ "$(next_entry)" = "$(grub_id "$(trial)")" ] && grub-editenv /boot/grub/grubenv unset next_entry
+		rm -f $S/trial $S/waiting; return 0
+	fi
+	if ! ready "$c"; then
+		[ -s $S/waiting ] && [ "$(cut -d' ' -f1 $S/waiting)" = "$c" ] || echo "$c $(date +%s)" > $S/waiting
+		log "$c: not ready yet (driver build or GRUB entry missing); not armed"
+		return 0
+	fi
+	rm -f $S/waiting
+	[ -e $S/parked ] && return 0 # mid-hibernate: the sleep hook owns next_entry
+	id=$(grub_id "$c")
+	if [ "$(next_entry)" != "$id" ]; then grub-reboot "$id" && log "armed one-shot trial of $c"; fi
+	[ "$(trial)" = "$c" ] || { echo "$c" > $S/trial; echo 0 > $S/tries; }
+}
+
+# ---------- checks (0 pass, 1 fail, 2 can't tell) ----------
+REASONS=
+fail() { REASONS="$REASONS; $*"; }
+chk_wifi() {
+	local dev= n i st
+	for i in $(seq 12); do
+		for n in /sys/class/net/*; do
+			[ "$(basename "$(readlink -f "$n/device/driver" 2>/dev/null)")" = brcmfmac ] && dev=$(basename "$n")
+		done
+		[ -n "$dev" ] && break; sleep 5
+	done
+	[ -n "$dev" ] || { fail "Wi-Fi: no wireless interface"; return 1; }
+	rfkill list wlan 2>/dev/null | grep -q 'Soft blocked: yes' && { log "wifi: radio is off, can't tell"; return 2; }
+	for i in $(seq 18); do
+		st=$(nmcli -t -g GENERAL.STATE device show "$dev" 2>/dev/null)
+		case "$st" in 100*) log "wifi: $dev connected"; return 0 ;; esac
+		sleep 5
+	done
+	for i in 1 2 3; do
+		iw dev "$dev" scan >/dev/null 2>&1 && { log "wifi: not connected, but scanning works"; return 0; }
+		sleep 10
+	done
+	fail "Wi-Fi: scanning fails"; return 1
+}
+chk_display() { # Intel mode (amdgpu blacklisted): the panel must be on i915; otherwise any driver
+	local c i want=
+	grep -qw nomodeset /proc/cmdline && return 2
+	grep -q 'modprobe.blacklist=amdgpu' /proc/cmdline && want=i915
+	for i in $(seq 6); do
+		for c in /sys/class/drm/card*-eDP-*; do
+			[ -z "$want" ] || [ "$(basename "$(readlink -f "$c/device/device/driver" 2>/dev/null)")" = "$want" ] || continue
+			[ "$(cat "$c/status" 2>/dev/null)" = connected ] && return 0
+		done
+		sleep 5
+	done
+	fail "screen: no panel${want:+ on $want}"; return 1
+}
+same_mod() { # module-name file
+	[ -r /sys/module/$1/srcversion ] && [ "$(cat /sys/module/$1/srcversion)" = "$(modinfo -F srcversion "$2" 2>/dev/null)" ]
+}
+chk_touchbar() {
+	has_tb || return 0
+	local f; f=$(ls /lib/modules/$(uname -r)/updates/dkms/apple-touchbar.ko* 2>/dev/null | head -1)
+	[ -n "$f" ] && same_mod apple_touchbar "$f" && return 0
+	fail "Touch Bar: patched driver not loaded"; return 1
+}
+chk_speakers() {
+	has_spk || return 0
+	same_mod snd_hda_codec_cs8409 /lib/modules/$(uname -r)/updates/codecs/cirrus/snd-hda-codec-cs8409.ko && return 0
+	fail "speakers: Mac speaker driver not loaded"; return 1
+}
+chk_log() {
+	journalctl -k -b --no-pager 2>/dev/null | grep -qE 'Oops|BUG:|general protection fault|Call Trace' &&
+		{ fail "kernel log shows a crash/warning"; return 1; }
+	return 0
+}
+run_checks() {
+	local r=0 c
+	REASONS=
+	for c in chk_wifi chk_display chk_touchbar chk_speakers chk_log; do
+		$c; case $? in 1) r=1 ;; 2) [ $r = 0 ] && r=2 ;; esac
+	done
+	REASONS=${REASONS#; }
+	return $r
+}
+
+# ---------- boot ----------
+boot() {
+	local r kg t tries
+	r=$(uname -r); kg=$(known_good); t=$(trial)
+	if [ -e $S/parked ]; then # a hibernate that never resumed; next_entry was ours, not a trial
+		rm -f $S/parked; log "boot $r after an unfinished hibernate"
+	elif [ -n "$t" ] && [ "$r" = "$t" ]; then
+		say "trial boot of $t (known-good $kg)"
+		echo "$t $(cat /proc/sys/kernel/random/boot_id)" > $S/started
+		for i in $(seq 60); do systemctl is-active -q graphical.target && break; sleep 5; done; sleep 30
+		run_checks; case $? in
+		0)	grub-set-default "$(grub_id "$t")"; echo "$t" > $S/known-good; rm -f $S/trial $S/started $S/tries
+			update-grub >> "$LOG" 2>&1 # refresh the mbp-safe fallback entry for the new known-good
+			say "PROMOTED $t: all checks passed"
+			notify normal "Kernel updated" "Linux $t passed every check (Wi-Fi, screen, Touch Bar, speakers) and is now the default." & ;;
+		1)	echo "$t $REASONS" >> $S/failed; rm -f $S/trial $S/started $S/tries
+			[ "$(next_entry)" = "$(grub_id "$t")" ] && grub-editenv /boot/grub/grubenv unset next_entry
+			say "FAILED $t: $REASONS"
+			notify critical "New kernel didn't pass, nothing lost" "Linux $t: $REASONS. Restart and the Mac goes back to $kg, which stays the default." & ;;
+		*)	rm -f $S/started; say "trial of $t inconclusive ($REASONS); will try again next restart" ;;
+		esac
+	elif [ -n "$t" ]; then # armed, but this boot isn't the trial: it hung, or was switched off early
+		local why=
+		if [ -s $S/started ] && [ "$(cut -d' ' -f1 $S/started)" = "$t" ]; then why="stopped during its checks"
+		elif [ "$(next_entry)" != "$(grub_id "$t")" ]; then why="didn't finish booting"; fi
+		rm -f $S/started
+		if [ -n "$why" ]; then
+			tries=$(( $(cat $S/tries 2>/dev/null || echo 0) + 1 )); echo $tries > $S/tries
+			log "$t trial $why; $r booted instead (attempt $tries of 2)"
+			if [ $tries -ge 2 ]; then
+				echo "$t trial $why, twice" >> $S/failed; rm -f $S/trial $S/tries
+				say "FAILED $t: trial $why, twice"
+				notify critical "New kernel didn't pass, nothing lost" "Linux $t: trial boot $why, twice. The Mac is on $kg, which stays the default." &
+			fi
+		fi
+	fi
+	arm
+	if [ -s $S/waiting ] && [ $(( $(date +%s) - $(cut -d' ' -f2 $S/waiting) )) -gt 604800 ]; then
+		notify normal "Kernel update waiting" "Linux $(cut -d' ' -f1 $S/waiting) is installed but its drivers couldn't be built for a week. Details: sudo mbp-kernel status" &
+	fi
+	wait
+}
+
+# ---------- sleep hook ----------
+sleep_hook() { # pre|post  hibernate|...
+	case "$2" in hibernate|hybrid-sleep|suspend-then-hibernate) ;; *) return 0 ;; esac
+	case "$1" in
+	pre)	touch $S/parked; grub-reboot "$(grub_id "$(uname -r)")"; log "hibernating: next power-on boots $(uname -r)" ;;
+	post)	rm -f $S/parked
+		if [ -n "$(trial)" ]; then grub-reboot "$(grub_id "$(trial)")"; else grub-editenv /boot/grub/grubenv unset next_entry; fi ;;
+	esac
+}
+
+status() {
+	local k; echo "running:    $(uname -r)"; echo "known-good: $(known_good)"
+	echo "default:    $(grub-editenv /boot/grub/grubenv list | sed -n 's/^saved_entry=//p')"
+	echo "next boot:  $(next_entry)"; echo "trial:      $(trial)"
+	[ -s $S/waiting ] && echo "waiting:    $(cut -d' ' -f1 $S/waiting) since $(date -d @"$(cut -d' ' -f2 $S/waiting)")"
+	echo "installed:"; for k in $(kernels); do
+		printf '  %-22s touchbar=%s speakers=%s grub=%s%s\n' "$k" "$(tb_ok $k && echo yes || echo no)" \
+			"$(spk_ok $k && echo yes || echo no)" "$(in_grub $k && echo yes || echo no)" \
+			"$(is_failed $k && echo "  FAILED: $(grep "^$k " $S/failed | tail -1 | cut -d' ' -f2-)")"
+	done
+	echo "last log:"; tail -5 "$LOG" 2>/dev/null | sed 's/^/  /'
+}
+
+[ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
+exec 9> /run/mbp-kernel.lock
+case "${1:-}" in
+prepare) flock -w 600 9; arm ;;
+boot)    flock -w 600 9; boot ;;
+sleep)   flock -w 30 9; sleep_hook "${2:-}" "${3:-}" ;;
+status)  status ;;
+init)    flock 9; uname -r > $S/known-good; rm -f $S/trial $S/failed $S/tries $S/started
+	grub-set-default "$(grub_id "$(uname -r)")" && say "known-good set to $(uname -r)"; arm; status ;;
+retry)   flock 9; [ -n "${2:-}" ] || { echo "usage: mbp-kernel retry <kver>" >&2; exit 1; }
+	sed -i "/^$2 /d" $S/failed 2>/dev/null; log "retry $2 requested"; arm; status ;;
+check)   [ "${2:-}" = --dry-run ] || { echo "usage: mbp-kernel check --dry-run" >&2; exit 1; }
+	run_checks; r=$?; echo "result: $([ $r = 0 ] && echo PASS || { [ $r = 1 ] && echo FAIL || echo UNSURE; }) ${REASONS:+($REASONS)}"; exit $r ;;
+*) sed -n '2,16p' "$0"; exit 1 ;;
+esac

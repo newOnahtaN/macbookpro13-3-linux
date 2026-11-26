@@ -1,0 +1,3 @@
+// After every apt/dpkg run: build the speaker driver for newly installed kernels and arm a
+// one-shot trial boot (mbp-kernel). Never fails the apt run.
+DPkg::Post-Invoke { "if [ -x /usr/local/sbin/mbp-kernel ]; then /usr/local/sbin/mbp-kernel prepare >/dev/null 2>&1 || true; fi"; };

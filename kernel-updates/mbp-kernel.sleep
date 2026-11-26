@@ -1,0 +1,5 @@
+#!/bin/sh
+# Make a hibernated session wake in the kernel that hibernated it (mbp-kernel).
+# Only writes the GRUB environment file; never touches anything userspace holds open.
+[ -x /usr/local/sbin/mbp-kernel ] && /usr/local/sbin/mbp-kernel sleep "$1" "$2"
+exit 0
